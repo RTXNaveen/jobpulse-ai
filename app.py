@@ -1,173 +1,326 @@
 import os
+import json
+import tempfile
+from datetime import datetime
+
+APPLIED_FILE = "applied_jobs.json"
+
+def load_applied_jobs() -> dict:
+    if os.path.exists(APPLIED_FILE):
+        try:
+            with open(APPLIED_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def save_applied_jobs(data: dict):
+    with open(APPLIED_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-from crewai import Agent, Task, Crew, Process, LLM
+from pypdf import PdfReader
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
+from jobspy import scrape_jobs
 
-# 1. Load Gemini API key securely (supports both local .env and Streamlit Cloud secrets)
-load_dotenv(override=True)
+load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")
-if not api_key:
+client = genai.Client(api_key=api_key)
+
+st.set_page_config(page_title="AI Resume Job Finder", page_icon="🔍", layout="wide")
+st.title("🔍 AI Resume-to-Job Finder")
+st.caption("Upload your resume, filter by city, radius, internships, experience, and salary.")
+
+class ResumeProfile(BaseModel):
+    target_role: str
+    top_skills: list[str]
+    summary: str
+
+def read_resume(pdf_path: str) -> str:
+    reader = PdfReader(pdf_path)
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+def analyze_resume(resume_text: str, job_type_label: str, experience_label: str) -> ResumeProfile:
+    prompt = f"""
+    Analyze this resume and extract:
+    1. target_role: The single best job search query tailored to:
+       - Preferred Job Type: {job_type_label}
+       - Experience Level: {experience_label}
+       (Example: if Internship is selected, output something like "Software Engineer Intern" or "AI Intern". If Fresher is selected, output something like "Junior Software Engineer" or "Entry Level Python Developer". Keep it short: 2-4 words.)
+    2. top_skills: Top 6 technical skills.
+    3. summary: A 1-sentence candidate pitch.
+
+    RESUME:
+    {resume_text}
+    """
+    import time
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    last_err = None
+    for attempt in range(3):
+        for model_name in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ResumeProfile,
+                    ),
+                )
+                return ResumeProfile.model_validate_json(response.text)
+            except Exception as e:
+                last_err = e
+                time.sleep(2)
+    raise last_err
+
+def estimate_annual_lpa(row):
+    max_amt = row.get("max_amount")
+    min_amt = row.get("min_amount")
+    val = max_amt if pd.notna(max_amt) else (min_amt if pd.notna(min_amt) else None)
+    if val is None:
+        return None
     try:
-        api_key = st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        api_key = None
-
-# 2. Configure Free Gemini Model
-gemini_llm = LLM(
-    model="gemini/gemini-3.5-flash-lite",
-    api_key=api_key
-)
-
-# 3. Streamlit Web Interface
-st.set_page_config(page_title="Multi-Agent Code Reviewer", layout="wide")
-st.title("Multi-Agent Code Debugger & Reviewer")
-st.write("Upload a code file or paste your code below. Four specialized AI agents will debug, audit security, optimize, and document it.")
-
-# --- FILE UPLOAD ---
-uploaded_file = st.file_uploader("Upload a code file (optional)", type=["py", "java", "c", "cpp"])
-
-languages = ["Python", "Java", "C", "C++"]
-default_lang_index = 0
-loaded_code = ""
-
-if uploaded_file is not None:
-    loaded_code = uploaded_file.read().decode("utf-8")
-    ext = uploaded_file.name.split(".")[-1].lower()
-    ext_map = {"py": 0, "java": 1, "c": 2, "cpp": 3}
-    default_lang_index = ext_map.get(ext, 0)
-    st.info(f"Loaded `{uploaded_file.name}` successfully.")
-
-language = st.selectbox("Select Programming Language", languages, index=default_lang_index)
-code_input = st.text_area(
-    "Paste or review your code here:",
-    value=loaded_code,
-    height=250,
-    placeholder="def add(a, b):\n    return a - b"
-)
-
-if st.button("Run Multi-Agent Review", type="primary"):
-    if not api_key:
-        st.error("GEMINI_API_KEY not found. Please check your .env file or Streamlit Secrets.")
-    elif not code_input.strip():
-        st.warning("Please upload a file or paste some code first.")
+        val = float(val)
+    except (ValueError, TypeError):
+        return None
+    interval = str(row.get("interval", "")).lower()
+    if "month" in interval:
+        annual = val * 12
+    elif "week" in interval:
+        annual = val * 52
+    elif "hour" in interval:
+        annual = val * 2080
     else:
-        with st.spinner("4 Agents are collaborating on your code..."):
+        annual = val
+    return annual / 100000.0
 
-            # --- AGENT 1: BUG HUNTER ---
-            bug_hunter = Agent(
-                role="Senior Bug Hunter",
-                goal=f"Find all syntax, runtime, and logic errors in the given {language} code.",
-                backstory="You are an expert QA engineer who catches subtle bugs and edge cases.",
-                llm=gemini_llm,
-                verbose=False
-            )
+def format_salary(row):
+    min_amt = row.get("min_amount")
+    max_amt = row.get("max_amount")
+    interval = row.get("interval")
+    currency = row.get("currency") if pd.notna(row.get("currency")) else "INR"
+    if pd.isna(min_amt) and pd.isna(max_amt):
+        return "Salary not disclosed"
+    parts = []
+    if pd.notna(min_amt):
+        parts.append(f"{int(float(min_amt)):,}")
+    if pd.notna(max_amt) and max_amt != min_amt:
+        parts.append(f"{int(float(max_amt)):,}")
+    amt_str = " – ".join(parts)
+    int_str = f" / {interval}" if pd.notna(interval) else ""
+    return f"{currency} {amt_str}{int_str}"
 
-            # --- AGENT 2: SECURITY REVIEWER ---
-            security_reviewer = Agent(
-                role="Application Security Engineer",
-                goal=f"Identify security vulnerabilities, hardcoded secrets, injection risks, or unsafe practices in the {language} code.",
-                backstory="You are a cybersecurity specialist who audits source code for OWASP Top 10 vulnerabilities and data leaks.",
-                llm=gemini_llm,
-                verbose=False
-            )
+# --- Sidebar Filters ---
+with st.sidebar:
+    st.header("📍 Location & Radius")
+    preset_cities = [
+        "Kochi, Kerala",
+        "Thiruvananthapuram, Kerala",
+        "Kottayam, Kerala",
+        "Bengaluru, Karnataka",
+        "Chennai, Tamil Nadu",
+        "Hyderabad, Telangana",
+        "Pune, Maharashtra",
+        "Mumbai, Maharashtra",
+    ]
+    selected_cities = st.multiselect(
+        "Select Cities",
+        options=preset_cities,
+        default=["Kochi, Kerala", "Bengaluru, Karnataka"],
+    )
+    custom_cities_input = st.text_input(
+        "Add Custom Cities (comma-separated)",
+        placeholder="e.g. Kozhikode, Coimbatore",
+    )
+    distance_km = st.slider("Search Radius (km)", min_value=5, max_value=200, value=25, step=5)
 
-            # --- AGENT 3: OPTIMIZER ---
-            optimizer = Agent(
-                role="Code Optimizer",
-                goal=f"Fix all bugs and security issues found, and rewrite the {language} code to be cleaner, safer, and faster.",
-                backstory="You are a senior software architect focused on clean, secure code and time/space complexity.",
-                llm=gemini_llm,
-                verbose=False
-            )
+    st.divider()
+    st.header("🎯 Role, Experience & Salary")
+    job_type_map = {
+        "Any": None,
+        "Internship": "internship",
+        "Full-time": "fulltime",
+        "Part-time": "parttime",
+        "Contract": "contract",
+    }
+    job_type_choice = st.selectbox("Job Type / Internships", list(job_type_map.keys()))
 
-            # --- AGENT 4: DOCUMENTER ---
-            documenter = Agent(
-                role="Technical Educator",
-                goal="Explain the bugs, security risks, and the final optimized code in simple, beginner-friendly terms.",
-                backstory="You are a great CS tutor who explains complex fixes clearly with bullet points.",
-                llm=gemini_llm,
-                verbose=False
-            )
+    experience_choice = st.selectbox(
+        "Experience Level",
+        [
+            "Any",
+            "Fresher / 0–1 years",
+            "Junior / 1–3 years",
+            "Mid-Level / 3–5 years",
+            "Senior / 5+ years",
+        ],
+    )
 
-            # --- TASKS ---
-            task_debug = Task(
-                description=f"Analyze this {language} code and list every syntax, runtime, or logic bug:\n\n{code_input}",
-                expected_output="A clear bulleted list of all bugs found with line/logic explanations.",
-                agent=bug_hunter
-            )
+    min_salary_lpa = st.slider(
+        "Minimum Salary (₹ LPA)",
+        min_value=0.0,
+        max_value=30.0,
+        value=0.0,
+        step=0.5,
+        help="Filters results based on listed pay (0 = no minimum).",
+    )
+    include_undisclosed = st.checkbox("Include jobs with undisclosed salary", value=True)
+    hide_applied = st.checkbox("Hide already applied jobs", value=False)
+    selected_sites = st.multiselect(
+        "Job Boards",
+        options=["linkedin", "indeed", "google", "glassdoor"],
+        default=["linkedin", "indeed"],
+    )
 
-            task_security = Task(
-                description=f"Audit this {language} code for security vulnerabilities (e.g., hardcoded API keys/passwords, SQL/command injection, unsafe functions, buffer overflows):\n\n{code_input}",
-                expected_output="A bulleted list of security risks with severity levels (High/Medium/Low) and how to fix them. If none are found, state that clearly.",
-                agent=security_reviewer
-            )
+# Combine preset + custom cities
+cities_to_search = list(selected_cities)
+if custom_cities_input.strip():
+    cities_to_search.extend([c.strip() for c in custom_cities_input.split(",") if c.strip()])
 
-            task_optimize = Task(
-                description=f"Using both the bug report and the security audit, fix all issues and optimize the {language} code for readability, security, and performance.",
-                expected_output=f"The complete, corrected, secure, and optimized {language} code block.",
-                agent=optimizer,
-                context=[task_debug, task_security]
-            )
+# --- Main UI ---
+uploaded_file = st.file_uploader("Upload your Resume (PDF)", type=["pdf"])
 
-            task_document = Task(
-                description="Summarize what bugs and security issues were found, what changed, and how the final code works in simple terms.",
-                expected_output="A beginner-friendly explanation with a 'Before vs. After' summary.",
-                agent=documenter,
-                context=[task_debug, task_security, task_optimize]
-            )
+if uploaded_file and st.button("🔍 Find Matching Jobs", type="primary", use_container_width=True):
+    if not cities_to_search:
+        st.warning("Please select or enter at least one city in the sidebar.")
+    else:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(uploaded_file.getbuffer())
+            tmp_pdf_path = tmp.name
 
-            # --- CREW EXECUTION ---
-            crew = Crew(
-                agents=[bug_hunter, security_reviewer, optimizer, documenter],
-                tasks=[task_debug, task_security, task_optimize, task_document],
-                process=Process.sequential
-            )
+        try:
+            with st.status("Analyzing resume & searching live jobs...", expanded=True) as status:
+                st.write("📄 Extracting text from your resume...")
+                resume_text = read_resume(tmp_pdf_path)
 
-            crew.kickoff()
+                st.write("🧠 Matching your resume to the selected filters with Gemini...")
+                profile = analyze_resume(resume_text, job_type_choice, experience_choice)
+                st.session_state.profile = profile
+                st.write(f"🎯 Search Query: **{profile.target_role}** ({job_type_choice} | {experience_choice})")
 
-        # 4. Display Output in 4 Tabs
-        st.success("Review Complete!")
+                distance_miles = max(1, int(round(distance_km * 0.621371)))
+                all_jobs = []
 
-        # --- OPTION 4: EXPORT FULL REPORT AS MARKDOWN ---
-        full_report = f"""# Multi-Agent Code Review Report ({language})
+                for city in cities_to_search:
+                    st.write(f"🌐 Searching **{city}** within **{distance_km} km**...")
+                    try:
+                        scrape_kwargs = {
+                            "site_name": selected_sites if selected_sites else ["linkedin", "indeed"],
+                            "search_term": profile.target_role,
+                            "location": city,
+                            "distance": distance_miles,
+                            "results_wanted": 25 if "linkedin" in selected_sites else 100,
+                            "country_indeed": "India",
+                        }
+                        if job_type_map[job_type_choice]:
+                            scrape_kwargs["job_type"] = job_type_map[job_type_choice]
 
-## 1. Bug Hunter Report
-{task_debug.output.raw}
+                        df = scrape_jobs(**scrape_kwargs)
+                        if df is not None and not df.empty:
+                            df["searched_city"] = city
+                            all_jobs.append(df)
+                    except Exception as e:
+                        st.write(f"⚠️ Skipped {city}: {e}")
 
----
+                if all_jobs:
+                    combined = pd.concat(all_jobs, ignore_index=True)
+                    if "job_url" in combined.columns:
+                        combined = combined.drop_duplicates(subset=["job_url"])
+                    combined["estimated_lpa"] = combined.apply(estimate_annual_lpa, axis=1)
+                    st.session_state.jobs = combined
+                    status.update(label=f"✅ Found {len(combined)} live jobs!", state="complete")
+                else:
+                    st.session_state.jobs = pd.DataFrame()
+                    status.update(label="No jobs found. Try widening the km radius or changing Job Type.", state="complete")
+        finally:
+            if os.path.exists(tmp_pdf_path):
+                os.remove(tmp_pdf_path)
 
-## 2. Security Audit Report
-{task_security.output.raw}
+# --- Display Results ---
+if "profile" in st.session_state and st.session_state.profile:
+    p = st.session_state.profile
+    st.info(f"**Search Query Used:** {p.target_role} | **Top Skills:** {', '.join(p.top_skills)}")
 
----
+if "jobs" in st.session_state and st.session_state.jobs is not None and not st.session_state.jobs.empty:
+    filtered_df = st.session_state.jobs.copy()
 
-## 3. Optimized & Fixed Code
-{task_optimize.output.raw}
+    # Apply live Salary filter
+    if min_salary_lpa > 0:
+        if include_undisclosed:
+            filtered_df = filtered_df[
+                filtered_df["estimated_lpa"].isna() | (filtered_df["estimated_lpa"] >= min_salary_lpa)
+            ]
+        else:
+            filtered_df = filtered_df[
+                filtered_df["estimated_lpa"].notna() & (filtered_df["estimated_lpa"] >= min_salary_lpa)
+            ]
+    elif not include_undisclosed:
+        filtered_df = filtered_df[filtered_df["estimated_lpa"].notna()]
 
----
+    applied_jobs = load_applied_jobs()
+    if hide_applied and applied_jobs:
+        def _is_not_applied(r):
+            d = r.get("job_url_direct")
+            u = d if isinstance(d, str) and d.startswith("http") else r.get("job_url")
+            return u not in applied_jobs
+        filtered_df = filtered_df[filtered_df.apply(_is_not_applied, axis=1)]
 
-## 4. Technical Documentation & Summary
-{task_document.output.raw}
-"""
-        st.download_button(
-            label="Download Full Review Report (.md)",
-            data=full_report,
-            file_name="code_review_report.md",
-            mime="text/markdown"
-        )
+    st.subheader(f"Live Matching Jobs ({len(filtered_df)})")
 
-        tab1, tab2, tab3, tab4 = st.tabs([
-            "1. Bug Hunter",
-            "2. Security Reviewer",
-            "3. Optimizer",
-            "4. Documenter"
-        ])
+    if filtered_df.empty:
+        st.warning("No jobs match the current salary filter. Try lowering the Minimum Salary slider or enabling 'Include jobs with undisclosed salary'.")
+    else:
+        for idx, row in filtered_df.iterrows():
+            with st.container(border=True):
+                col1, col2 = st.columns([4, 1])
+                with col1:
+                    st.markdown(f"### {row.get('title', 'Untitled Role')}")
+                    j_type = row.get("job_type")
+                    type_badge = f" • 🏷️ {j_type}" if pd.notna(j_type) and str(j_type).strip() else ""
+                    salary_text = format_salary(row)
+                    st.write(
+                        f"🏢 **{row.get('company', 'Unknown')}** • "
+                        f"📍 {row.get('location', row.get('searched_city', ''))}"
+                        f"{type_badge} • 🔗 {row.get('site', '')}"
+                    )
+                    st.caption(f"💰 {salary_text}")
+                with col2:
+                    direct = row.get("job_url_direct")
+                    url = direct if isinstance(direct, str) and direct.startswith("http") else row.get("job_url")
+                    if isinstance(url, str) and url.startswith("http"):
+                        st.link_button("Apply Now ↗", url, type="primary", use_container_width=True)
+                        if url in applied_jobs:
+                            st.success("✅ Applied")
+                        else:
+                            if st.button("Mark Applied", key=f"mark_{idx}", use_container_width=True):
+                                applied_jobs[url] = {
+                                    "title": str(row.get("title", "Untitled Role")),
+                                    "company": str(row.get("company", "Unknown")),
+                                    "location": str(row.get("location", row.get("searched_city", ""))),
+                                    "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                }
+                                save_applied_jobs(applied_jobs)
+                                st.rerun()
 
-        with tab1:
-            st.markdown(task_debug.output.raw)
-        with tab2:
-            st.markdown(task_security.output.raw)
-        with tab3:
-            st.markdown(task_optimize.output.raw)
-        with tab4:
-            st.markdown(task_document.output.raw)
+# --- Applied Jobs History ---
+st.divider()
+applied_history = load_applied_jobs()
+with st.expander(f"📋 Applied Jobs History ({len(applied_history)})", expanded=False):
+    if not applied_history:
+        st.caption("No applied jobs saved yet. Click 'Mark Applied' on any job card to track it here.")
+    else:
+        for job_url, info in list(applied_history.items()):
+            c1, c2, c3 = st.columns([4, 1, 1])
+            with c1:
+                st.markdown(f"**{info['title']}** — {info['company']} ({info['location']})")
+                st.caption(f"Applied on {info['applied_at']}")
+            with c2:
+                st.link_button("Open ↗", job_url, use_container_width=True)
+            with c3:
+                if st.button("Remove", key=f"rem_{job_url}", use_container_width=True):
+                    del applied_history[job_url]
+                    save_applied_jobs(applied_history)
+                    st.rerun()
